@@ -1,0 +1,613 @@
+---
+title: "Time Series Analyses of Amphibian Data Collected from the Cottonwood Lake Study Site Demonstrates Homogenous Species Composition"
+author: "Javier Arambula Rascon"
+bibliography: references.bib
+format:
+  pdf:
+    pdf-engine: xelatex
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    # List of figures
+    lof: true
+    # List of tables
+    lot: true
+    geometry: ["margin=1in"]
+    fig-cap-location: bottom
+    tbl-cap-location: top
+execute:
+  # Show code by default
+  echo: false
+  # Prevent warnings, messages, errors to render
+  # Keeps document clean
+  warning: false
+  message: false
+  error: false
+  # Cache outputs until code/inputs change
+  # Faster renders and more reproducible
+  freeze: auto
+# Collapsible code blocks in HTML format if exported 
+# Harmless in PDF
+code-fold: show
+code-line-numbers: false
+editor: visual
+---
+
+## Global Configs
+
+We first need to set up some global configurations in order to ensure the reproducibility of this working environment. We set a CRAN mirror to install packages from if necessary and set a base width.
+
+We also need to set some chunk defaults for Knitr to ensure figures/chunks look the same. In order to create a PDF we need to set a CRAN mirror
+
+```{r setup, include=TRUE, echo=FALSE}
+options(
+  repos = c(CRAN = "https://cran.rstudio.com/"),
+  width = 100
+)
+
+# Knitr defaults
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 6,
+  fig.height = 4,
+  dpi = 300,
+  dev = "pdf",
+  out.width = "90%"
+)
+
+# We create an output directory to save results
+dir.create("midterm_results", showWarnings = FALSE)
+```
+
+We can then download our packages. We first test if the packages are installed using the `setdiff` command. This command tests two vectors and returns any value that is not in both. Here we create a `pkgs` vector with our packages of interest and test the installed packages on the system using `rownames(installed.packages()).`
+
+```{r, eval=FALSE}
+pkgs <- c("ggplot2", "tidyverse", "vegan", "usmap", "ggforce", "sf")
+
+install.packages(setdiff(pkgs, rownames(installed.packages())))
+```
+
+```{r}
+# We can now load in our libraries without a namespace.
+library("ggplot2")
+library("tidyverse")
+library("vegan")
+library("usmap")
+library("ggforce")
+library("sf")
+```
+
+Data was retrieved from [BioTime](https://biotime.st-andrews.ac.uk/selectStudy.php?study=755). This data set has 2483 records with 7 distinct amphibian/reptile species recorded from the Cottonwood Lake study area in North Dakota (@mushet2022). Samples were collected over a 5 day period every month throughout the duration of the study.
+
+```{r}
+#| fig-cap: Cottonwood Lake Study Area
+cottonwood_lon <- -99.111165
+cottonwood_lat <- 47.101695
+
+circle_center <- data.frame(
+  lon = cottonwood_lon,
+  lat = cottonwood_lat
+)
+
+circle_coords <- usmap_transform(circle_center)
+
+circle_coords_df <- data.frame(st_coordinates(circle_coords))
+
+circle_coords_df$circle_radius <- 50000
+
+pmap <- plot_usmap(
+  regions = "states",
+  exclude = c("AK", "HI"),
+  fill = "grey",
+  color = "white"
+) +
+geom_circle(
+  data = circle_coords_df,
+  mapping = aes(x0 = X, y0 = Y, r = circle_radius),
+  color = "red",
+  fill = "red",
+  alpha = 0.5,
+  linewidth = 1
+) +
+labs(title = "Cottonwood Lake Study Area") +
+  theme()
+
+plot(pmap)
+
+ggsave(
+  filename = "midterm_results/map.png",
+  plot = pmap,
+  width = 8,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+```
+
+Pictured above is the location of the Cottonwood Lake study area. The plot was produced using the `usmap`, `ggplot2`, and `ggforce` packages (@usmap, @ggplot2, @ggforce).
+
+## Loading in our Data
+
+We can now begin loading in our data. Files were renamed to improve readability. These functions assume a working directory has been set to a location with the files or that files are located in the current directory as relative paths.
+
+```{r}
+# We read in our files
+raw_data <- read.csv("raw_data_cottonwood_lake.csv", 
+                     header = TRUE, 
+                     sep = ",")
+meta_data <- read.csv("metadata_cottonwood_lake.csv", 
+                      header = TRUE, 
+                      sep = ",")
+```
+
+We can now look at the structure and summary of our tables to see what we are working with
+
+```{r}
+head(structure(raw_data))
+```
+
+```{r}
+sum(is.na(raw_data$BIOMAS)) == nrow(raw_data)
+sum(is.na(raw_data$DAY)) == nrow(raw_data)
+```
+
+Since it looks like the entire column is empty for days we can just go ahead and drop the day and only look at our month and year. We create a new cleaned up object.
+
+```{r}
+tidy_data <- raw_data %>%
+  select(ABUNDANCE, valid_name, MONTH, YEAR) %>%
+  # lubridate defaults to the first day of the month for datetime objects
+  mutate(date = make_date(year = YEAR, month = MONTH))
+```
+
+## Analyses
+
+The goal of this analysis is to answer two main questions. First, how does diversity/richness change across time for the Cottonwood Lake study area? And secondly, how similar or dissimilar is the species composition for the Cottonwood Lake study area across time?
+
+We can start our analysis by first prepping an abundance table. This will give us a good understanding of the total number of species for each date time object. We need to subset out a portion of our data set, since there are too many dates leading to cluttered downstream plots. All data wrangling will be handled using the `tidyverse` with plotting conducted using `ggplot2` (@tidyverse, @ggplot2).
+
+```{r}
+# Prepping abundance table
+abundance_table <- tidy_data %>%
+  # We group by the species name and year
+  group_by(valid_name, date) %>%
+  filter(YEAR >= 2015) %>%
+  # We calculate the total abundance per year
+  summarise(ttl_abundance = sum(ABUNDANCE))
+```
+
+We are going to create a separate abundance table that is grouped by year instead. This will be useful for creating a simple plot of the overall abundances of species per year. This can give us insight into yearly trends for species dynamics/abundance.
+
+```{r}
+#| fig-cap: Yearly Abundance per Species
+
+# We create a new object
+abundance_table_2 <- tidy_data %>%
+  # We group by year instead of our previous datetime object
+  group_by(valid_name, YEAR) %>%
+  # We subset by the same cutoff as our previous table
+  filter(YEAR >= 2015) %>%
+  # We then calculate abundances
+  summarise(ttl_abundance = sum(ABUNDANCE)) %>%
+  mutate(YEAR = make_date(YEAR))
+
+abund_p <- ggplot(
+  abundance_table_2,
+  mapping = aes(
+    x = YEAR,
+    y = ttl_abundance,
+    fill = valid_name)
+  ) +
+  # We use stat = identity since we are passing in our own
+  # y values
+  # We need to set position to stack in order to create stacked
+  # bar plots
+  geom_bar(
+    stat = "identity",
+    position = "stack"
+  ) +
+  scale_x_date(
+    breaks = "1 year",
+    date_labels = "%Y"
+  ) +
+  # We use a color blind friendly pallete
+  scale_fill_viridis_d(option = "mako") +
+  # We create some nicer labels
+  labs(
+    x = "Date",
+    y = "Abundance",
+    title = "Yearly Abundance per Species for the Cottonwood Lake Study Area",
+    subtitle = "Amphibian Data Collected from 2015 to 2021",
+    fill = "Species Name"
+  ) +
+  # We need to
+  theme(
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust=1),
+    plot.title = element_text(
+      hjust = 0,
+      size = 12),
+    plot.subtitle = element_text(
+      hjust = 0,
+      size = 10),
+    legend.text = element_text(
+      size = 6,
+      face = "italic"),
+    legend.key.size = unit(
+      0.5,
+      "cm")
+    )
+
+plot(abund_p)
+```
+
+Interestingly, *Lithobates* appears to be the most common species with *Ambystoma* *mavortium* as the second most abundant. Just by eyeballing the data, we can see that while the richness of species is the same throughout (7 total species), the diversity is markedly different per year. The general trend, however, is that diversity appears to look quite low throughout time with an exaggerated presence of the top two species.
+
+A better way to visualize this would be to create a relative abundance table as well. This will tell us the proportions of each group which is easier to visualize than raw abundance values.
+
+```{r}
+relative_abundance_table <- tidy_data %>%
+  # We group by year instead_of our previous datetime object
+  group_by(valid_name, YEAR) %>%
+  # We subset by the same cutoff as our previous table
+  filter(YEAR >= 2015) %>%
+  # We then calculate abundances, 
+  # we drop_last here to prep for the next step
+  summarise(ttl_abundance = sum(ABUNDANCE), .groups = 'drop_last') %>%
+  # Now, we group only by YEAR to calculate 
+  # the total abundance for that year
+  group_by(YEAR) %>%
+  # Calculate the total yearly abundance across all species
+  mutate(yearly_total_abundance = sum(ttl_abundance)) %>%
+  # Calculate the relative abundance
+  mutate(relative_abundance = (ttl_abundance / yearly_total_abundance) * 100) %>%
+  # Ungroup to finish the calculations
+  ungroup() %>%
+  mutate(YEAR = make_date(YEAR))
+
+rel_abund_p <- ggplot(
+  relative_abundance_table,
+  mapping = aes(
+    x = YEAR,
+    y = relative_abundance,
+    fill = valid_name)
+  ) +
+  # We use stat = identity since we are passing in our own
+  # y values
+  # We need to set position to stack in order to create stacked
+  # bar plots
+  geom_bar(
+    stat = "identity",
+    position = "stack"
+  ) +
+  scale_x_date(
+    breaks = "1 year",
+    date_labels = "%Y"
+  ) +
+  # We use a color blind friendly pallete
+  scale_fill_viridis_d(option = "mako") +
+  # We create some nicer labels
+  labs(
+    x = "Date",
+    y = "Relative Abundance (%)",
+    title = "Relative Abundance per Species for the Cottonwood Lake Study Area",
+    subtitle = "Amphibian Data Collected from 2015 to 2021",
+    fill = "Species Name"
+  ) +
+  # We need to
+  theme(
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust=1),
+    plot.title = element_text(
+      hjust = 0,
+      size = 12),
+    plot.subtitle = element_text(
+      hjust = 0,
+      size = 10),
+    legend.text = element_text(
+      size = 6,
+      face = "italic"),
+    legend.key.size = unit(
+      0.5,
+      "cm")
+    )
+
+plot(rel_abund_p)
+
+ggsave(
+  filename = "midterm_results/rel_abundance.png",
+  plot = rel_abund_p,
+  width = 8,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+```
+
+Not surprisingly, this new plot confirms our previous suspicions and we can clearly see that the top 2/3 species have an out sized representation across our different time points. While this is interesting, it does take away the information that seasonality can provide (ie months) so it would be interesting to see whether this trend stays the same throughout the entire year or if seasonality introduces variation in species abundances.
+
+We can now calculate the Shannon's Diversity score for each time point. This will be completed using the `vegan` package (@vegan). However, first we need to prepare a matrix for our data set.
+
+```{r}
+# We need to prep a matrix for vegan's diversity function
+raw_matrix <- abundance_table %>%
+  # We use pivot wider to create a column for each species and assign
+  # the observed value as its row
+  # if there is no value we assign a 0 as a default
+  pivot_wider(
+    names_from = valid_name,
+    values_from = ttl_abundance,
+    values_fill = 0
+  )
+
+# We need to remove the year from our 
+# matrix since vegan::diversity expects nums
+vegan_matrix <- as.matrix(raw_matrix[,-1])
+
+# We add rownames for ease of id
+rownames(vegan_matrix) <- as.character(raw_matrix$date)
+```
+
+With our matrix in hand, we can start calculating our diversity indices.
+
+```{r}
+# We can now run the diversity function, shannon is the default index
+shannons <- diversity(vegan_matrix)
+
+# We need to create a dataframe for easier plotting with ggplot
+shannons_df <- data.frame(
+  # we create a date column using the rownames of the matrix
+  date = raw_matrix$date,
+  # we create an indice column containing our calculated values
+  indice = shannons
+) %>%
+  mutate(YEAR = year(date))
+head(shannons)
+```
+
+At a simple glance, our diversity scores are incredibly low. The Shannon-Weiner index can be summarized as a larger value indicating higher diversity with typical values ranging from 1.5 to 3.5, at least according to this article ([Purdue](https://va.tech.purdue.edu/vast2018/biodiversity.html)). Is it that surprising that our values are so low? Not necessarily. The overall richness of our data set is low to begin with at 7 total species, and the top 3 species are overwhelmingly abundant so its not that strange for the overall diversity indices being so low.
+
+If we look at the total for one of the rarer species, *Thamnophis* *radix*, `r sum(raw_data$valid_name == "Thamnophis radix")` or *Pseudacris* *maculata*, `r sum(raw_data$valid_name == "Pseudacris maculata")`, then our indices are not that surprising anymore.
+
+With all that said, we can still plot the indices over time and see what changes occur throughout the different date times objects. This will provide us with some extra information as ti whether there are noticeable changes in diversity across time.
+
+```{r}
+#| fig-cap: Shannon's Diversity
+
+# We need to define a custom function to make breaks for our dates
+# this is a bit hacky but we are only going to return may as the break
+# for each time point, this will hopefully make the plot
+# have better readability
+may_breaks <- function(limits) {
+  start_year <- year(limits[1])
+  end_year <- year(limits[2])
+  # Generate a sequence of May 1st for every year in the range
+  may_dates <- as.Date(paste0(seq(start_year, end_year), "-05-01"))
+  # Filter to only include dates within the actual data limits
+  may_dates <- may_dates[may_dates >= limits[1] & may_dates <= limits[2]]
+  return(may_dates)
+}
+
+# We map by date and shannons indice
+div_p <- ggplot(
+  shannons_df, 
+  mapping = aes(
+    x = date, 
+    y = indice)
+  ) +
+  # We create our geomline and make it a simple blue
+  geom_line(
+    color = "steelblue"
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    color = "red",
+    linetype = "dashed"
+    ) +
+  # We scale the x date so its easier to read
+  scale_x_date(
+    # We pass in the custom function
+    breaks = may_breaks,
+    date_labels = "%b, %Y"
+  ) +
+  geom_point(
+    color = "steelblue"
+  ) +
+  labs(
+    title = "Shannon's Diversity Across Time for the Cottonwood Lake Study Area",
+    subtitle = "Amphibian Data Collected from 2015 to 2021 - (Months 5, 6, 7, 8, 9)",
+    x = "Year",
+    y = "Shannon's Diversity"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(
+      angle = 90, 
+      vjust = 0.5, 
+      hjust=1),
+    plot.title = element_text(
+      hjust = 0,
+      size = 12),
+    plot.subtitle = element_text(
+      hjust = 0,
+      size = 10)
+    )
+  
+plot(div_p)
+
+ggsave(
+  filename = "midterm_results/diversity.png",
+  plot = div_p,
+  width = 8,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+```
+
+We can clearly see that diversity sees marked changes across time, with a general pattern of increased diversity near July.
+
+```{r}
+# Species richness
+rich <- specnumber(vegan_matrix)
+
+# We make a df of the richness object
+rich_df <- data_frame(
+  richness = rich,
+  date = rownames(vegan_matrix)
+)
+
+# We mutate the string of characters into a date time object
+rich_df <- rich_df %>%
+  mutate(
+    date = ymd(date)
+    )
+```
+
+```{r}
+#| fig-cap: Richness Over Time
+rich_p <- ggplot(
+  rich_df, 
+  mapping = aes(
+    x = date, 
+    richness)) +
+  geom_point() +
+  geom_line() +
+  # We scale the x date so its easier to read
+  scale_x_date(
+    breaks = "6 months",
+    date_labels = "%b, %Y"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 90, 
+      vjust = 0.5, 
+      hjust=1),
+    plot.title = element_text(
+      hjust = 0,
+      size = 12),
+    plot.subtitle = element_text(
+      hjust = 0,
+      size = 10)
+    )
+
+plot(rich_p)
+```
+
+Now granted, this does not look like the best result. However, we need to remember that there are only 7 species in the data set so the richness for the entire project is quite low, so it is not that surprising to see that particular time points are worse than others. Since this plot does not really help give us much information, we can instead plot by year instead of date time object to see changes in richness over years instead.
+
+```{r}
+#| fig-cap: Yearly Average Richness
+avg_richness <- rich_df %>%
+  mutate(year = year(date)) %>%
+  group_by(year) %>%
+  summarise(avg_richness = mean(richness))
+
+avg_rich_p <- ggplot(
+  avg_richness, 
+  mapping = aes(
+    x = year, 
+    y = avg_richness)) +
+  geom_line(
+    color = "steelblue"
+  ) +
+  geom_point(
+    color = "steelblue"
+  ) +
+  labs(
+    title = "Yearly Richness for the Cottonwood Lake Study Area",
+    subtitle = "Amphibian Data Collected from 2015 to 2021",
+    y = "Average Richness",
+    x = "Year"
+  )+
+  theme_minimal() +
+ theme(
+    axis.text.x = element_text(
+      angle = 90, 
+      vjust = 0.5, 
+      hjust=1),
+    plot.title = element_text(
+      hjust = 0,
+      size = 12),
+    plot.subtitle = element_text(
+      hjust = 0,
+      size = 10)
+    )
+
+plot(avg_rich_p)
+
+ggsave(
+  filename = "midterm_results/richness.png",
+  plot = avg_rich_p,
+  width = 8,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+```
+
+This looks much better and is quite a bit more informative, while not a rigorous statistical test, we can see that in general the richness appears to increase over time.
+
+```{r}
+#| fig-cap: Stress Plot for Non-Metric Multidimensional Scaling
+nmds <- metaMDS(vegan_matrix)
+stressplot(nmds)
+```
+
+```{r}
+#| fig-cap: NMDS
+# NMDS plotting
+nmds_df <- scores(nmds, display ="sites") %>%
+  as.data.frame() %>%
+  rownames_to_column("date") %>%
+  mutate(date = ymd(date))
+
+nmds_p <- ggplot(
+  nmds_df, 
+  mapping = aes(
+    x = NMDS1, 
+    y =NMDS2, 
+    color = date)) +
+  geom_point() +
+  labs(
+    title = "Visualizing Dissimilarites for the Cottonwood Lake Study Area using NMDS",
+    subtitle = "Amphibian Data Collected from 2015 to 2021",
+    color = "Date"
+  ) +
+  theme_minimal() +
+ theme(
+    axis.text.x = element_text(
+      angle = 90, 
+      vjust = 0.5, 
+      hjust=1),
+    plot.title = element_text(
+      hjust = 0,
+      size = 10),
+    plot.subtitle = element_text(
+      hjust = 0,
+      size = 8)
+    )
+
+plot(nmds_p)
+
+ggsave(
+  filename = "midterm_results/nmds.png",
+  plot = nmds_p,
+  width = 8,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+```
+
+It can be generally inferred that there are roughly 2 to 3 different clustering patterns in the dataset. This demonstrates a high degree of sample similarity which is expected given how highly homogeneous the data set truly is.
+
+## References
